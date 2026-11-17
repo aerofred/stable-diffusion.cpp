@@ -17,7 +17,8 @@ static bool build_ltxav(const sd::model_builders::Context& ctx, const TokenizerC
     result.diffusion               = std::make_shared<LTXV::LTXAVRunner>(sd::model_builders::diffusion_backend(ctx),
                                                                          tensor_storage_map,
                                                                          "model.diffusion_model",
-                                                                         weight_manager);
+                                                                         weight_manager,
+                                                                         sd_ctx_params->model_args);
     return true;
 }
 
