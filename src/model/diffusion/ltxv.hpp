@@ -14,6 +14,10 @@
 namespace LTXV {
 
     struct LTXAVConfig {
+        // Feed-forward token chunking inside each block: <0 automatic (about
+        // 256 MiB per f32 intermediate), 0 off, >0 tokens per range.
+        int64_t token_chunk = -1;
+
         int64_t in_channels                           = 128;
         int64_t out_channels                          = 128;
         int64_t hidden_size                           = 3840;
@@ -556,6 +560,64 @@ namespace LTXV {
         int64_t v_dim;
         int64_t a_dim;
         bool cross_attention_adaln;
+        int64_t token_chunk        = -1;
+        bool token_chunk_disabled_ = false;
+
+        void set_token_chunk(int64_t value) {
+            token_chunk = value;
+            for (const char* name : {"attn1", "audio_attn1", "attn2", "audio_attn2", "audio_to_video_attn", "video_to_audio_attn"}) {
+                auto attention = std::dynamic_pointer_cast<CrossAttention>(blocks[name]);
+                if (attention) {
+                    attention->q_chunk = value;
+                }
+            }
+        }
+
+        // x + gate * ff(modulate(rms_norm(x))). Long sequences run the
+        // feed-forward by token ranges so the 4 x dim intermediates of one
+        // range are released before the next; the block's peak then stops
+        // scaling with the token count. Ranges are written into one tensor
+        // with chained in-place sets, which keeps the result a single
+        // contiguous tensor for the graph cut (its root is what gets cached).
+        ggml_tensor* gated_feed_forward(GGMLRunnerContext* ctx,
+                                        FeedForward* ff,
+                                        ggml_tensor* x,
+                                        ggml_tensor* shift,
+                                        ggml_tensor* scale,
+                                        ggml_tensor* gate,
+                                        int64_t dim) {
+            ggml_context* g        = ctx->ggml_ctx;
+            const int64_t n_tokens = x->ne[1];
+            const int64_t chunk    = token_chunk_size(token_chunk, dim * 4 * static_cast<int64_t>(sizeof(float)) * 2, n_tokens);
+            const bool chunked     = !token_chunk_disabled_ && chunk < n_tokens &&
+                                 x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1;
+            if (!chunked) {
+                auto h = rms_norm(g, x);
+                h      = LTXV::modulate(ctx, h, shift, scale);
+                h      = ff->forward(ctx, h);
+                return ggml_add(g, x, apply_gate(g, h, gate));
+            }
+            DiT::TokenRangeWriter out(g, ggml_cont(g, x));
+            for (int64_t start = 0; start < n_tokens; start += chunk) {
+                const int64_t count = std::min(chunk, n_tokens - start);
+                auto x_c            = token_range(g, x, n_tokens, start, count);
+                auto h              = rms_norm(g, x_c);
+                h                   = LTXV::modulate(ctx, h,
+                                                     token_range(g, shift, n_tokens, start, count),
+                                                     token_range(g, scale, n_tokens, start, count));
+                h                   = ff->forward(ctx, h);
+                h                   = apply_gate(g, h, token_range(g, gate, n_tokens, start, count));
+                auto y              = ggml_add(g, x_c, h);
+                auto set            = out.write(y, start, count);
+                if (start == 0 && !ggml_backend_supports_op(ctx->backend, set)) {
+                    LOG_WARN("%s does not support GGML_OP_SET; LTX feed-forward token chunking disabled",
+                             ggml_backend_name(ctx->backend));
+                    token_chunk_disabled_ = true;
+                    return gated_feed_forward(ctx, ff, x, shift, scale, gate, dim);
+                }
+            }
+            return out.finish();
+        }
 
         void init_params(ggml_context* ctx, const String2TensorStorage& = {}, const std::string = "") override {
             // The tables determine the type of the modulation values applied to F32 activations.
@@ -608,14 +670,18 @@ namespace LTXV {
             if (count < 0) {
                 count = coeff - start;
             }
-            auto t      = ggml_reshape_3d(ctx->ggml_ctx, timestep, dim, coeff, timestep->ne[1]);
-            auto s      = ggml_reshape_3d(ctx->ggml_ctx, table, dim, coeff, 1);
-            auto e      = ggml_new_tensor_3d(ctx->ggml_ctx, timestep->type, dim, coeff, timestep->ne[1]);
-            t           = ggml_repeat(ctx->ggml_ctx, t, e);
-            s           = ggml_repeat(ctx->ggml_ctx, s, e);
-            auto out    = ggml_add(ctx->ggml_ctx, s, t);
-            auto chunks = ggml_ext_chunk(ctx, out, static_cast<int>(coeff), 1);
-            return std::vector<ggml_tensor*>(chunks.begin() + start, chunks.begin() + start + count);
+            // With per-token timesteps (image conditioning) `timestep` is
+            // [dim * coeff, tokens], so the sum is token-sized. Broadcasting the
+            // table and adding only the requested coefficients (through strided
+            // views) keeps that temporary at count/coeff of the full table.
+            auto t = ggml_reshape_3d(ctx->ggml_ctx, timestep, dim, coeff, timestep->ne[1]);
+            auto s = ggml_reshape_3d(ctx->ggml_ctx, table, dim, coeff, 1);
+            if (start != 0 || count != coeff) {
+                t = ggml_view_3d(ctx->ggml_ctx, t, dim, count, t->ne[2], t->nb[1], t->nb[2], start * t->nb[1]);
+                s = ggml_view_3d(ctx->ggml_ctx, s, dim, count, 1, s->nb[1], s->nb[2], start * s->nb[1]);
+            }
+            auto out = ggml_add(ctx->ggml_ctx, t, s);
+            return ggml_ext_chunk(ctx, out, static_cast<int>(count), 1);
         }
 
         ggml_tensor* apply_text_cross_attention(GGMLRunnerContext* ctx,
@@ -680,7 +746,7 @@ namespace LTXV {
             bool run_a2v = run_ax;
             bool run_v2a = run_ax;
 
-            auto v_mods = get_ada_values(ctx, v_table, v_timestep, v_dim, cross_attention_adaln ? 9 : 6);
+            auto v_mods = get_ada_values(ctx, v_table, v_timestep, v_dim, cross_attention_adaln ? 9 : 6, 0, 3);
             auto v_norm = rms_norm(ctx->ggml_ctx, vx);
             v_norm      = LTXV::modulate(ctx, v_norm, v_mods[0], v_mods[1]);
             auto v_sa   = attn1->forward(ctx, v_norm, nullptr, self_attention_mask, v_pe);
@@ -698,7 +764,7 @@ namespace LTXV {
             vx          = ggml_add(ctx->ggml_ctx, vx, v_txt);
 
             if (run_ax) {
-                auto a_mods = get_ada_values(ctx, a_table, a_timestep, a_dim, cross_attention_adaln ? 9 : 6);
+                auto a_mods = get_ada_values(ctx, a_table, a_timestep, a_dim, cross_attention_adaln ? 9 : 6, 0, 3);
                 auto a_norm = rms_norm(ctx->ggml_ctx, ax);
                 a_norm      = LTXV::modulate(ctx, a_norm, a_mods[0], a_mods[1]);
                 auto a_sa   = audio_attn1->forward(ctx, a_norm, nullptr, nullptr, a_pe);
@@ -721,8 +787,8 @@ namespace LTXV {
                 if (run_a2v) {
                     auto a2v_audio_table = ggml_ext_slice(ctx, params["scale_shift_table_a2v_ca_audio"], 1, 0, 4);
                     auto a2v_video_table = ggml_ext_slice(ctx, params["scale_shift_table_a2v_ca_video"], 1, 0, 4);
-                    auto a2v_audio       = get_ada_values(ctx, a2v_audio_table, a_cross_scale_shift_timestep, a_dim, 4);
-                    auto a2v_video       = get_ada_values(ctx, a2v_video_table, v_cross_scale_shift_timestep, v_dim, 4);
+                    auto a2v_audio       = get_ada_values(ctx, a2v_audio_table, a_cross_scale_shift_timestep, a_dim, 4, 0, 2);
+                    auto a2v_video       = get_ada_values(ctx, a2v_video_table, v_cross_scale_shift_timestep, v_dim, 4, 0, 2);
                     auto vx_scaled       = LTXV::modulate(ctx, vx_norm3, a2v_video[1], a2v_video[0]);
                     auto ax_scaled       = LTXV::modulate(ctx, ax_norm3, a2v_audio[1], a2v_audio[0]);
                     auto a2v_out         = audio_to_video_attn->forward(ctx, vx_scaled, ax_scaled, nullptr, v_cross_pe, a_cross_pe);
@@ -734,27 +800,21 @@ namespace LTXV {
                 if (run_v2a) {
                     auto v2a_audio_table = ggml_ext_slice(ctx, params["scale_shift_table_a2v_ca_audio"], 1, 0, 4);
                     auto v2a_video_table = ggml_ext_slice(ctx, params["scale_shift_table_a2v_ca_video"], 1, 0, 4);
-                    auto v2a_audio       = get_ada_values(ctx, v2a_audio_table, a_cross_scale_shift_timestep, a_dim, 4);
-                    auto v2a_video       = get_ada_values(ctx, v2a_video_table, v_cross_scale_shift_timestep, v_dim, 4);
-                    auto ax_scaled       = LTXV::modulate(ctx, ax_norm3, v2a_audio[3], v2a_audio[2]);
-                    auto vx_scaled       = LTXV::modulate(ctx, vx_norm3, v2a_video[3], v2a_video[2]);
+                    auto v2a_audio       = get_ada_values(ctx, v2a_audio_table, a_cross_scale_shift_timestep, a_dim, 4, 2, 2);
+                    auto v2a_video       = get_ada_values(ctx, v2a_video_table, v_cross_scale_shift_timestep, v_dim, 4, 2, 2);
+                    auto ax_scaled       = LTXV::modulate(ctx, ax_norm3, v2a_audio[1], v2a_audio[0]);
+                    auto vx_scaled       = LTXV::modulate(ctx, vx_norm3, v2a_video[1], v2a_video[0]);
                     auto v2a_out         = video_to_audio_attn->forward(ctx, ax_scaled, vx_scaled, nullptr, a_cross_pe, v_cross_pe);
                     auto v2a_gate_table  = ggml_ext_slice(ctx, params["scale_shift_table_a2v_ca_audio"], 1, 4, 5);
                     auto v2a_gate        = get_ada_values(ctx, v2a_gate_table, a_cross_gate_timestep, a_dim, 1)[0];
                     ax                   = ggml_add(ctx->ggml_ctx, ax, apply_gate(ctx->ggml_ctx, v2a_out, v2a_gate));
                 }
                 auto a_ff_mods = get_ada_values(ctx, a_table, a_timestep, a_dim, cross_attention_adaln ? 9 : 6, 3, 3);
-                auto ax_scaled = rms_norm(ctx->ggml_ctx, ax);
-                ax_scaled      = LTXV::modulate(ctx, ax_scaled, a_ff_mods[0], a_ff_mods[1]);
-                auto a_ff_out  = audio_ff->forward(ctx, ax_scaled);
-                ax             = ggml_add(ctx->ggml_ctx, ax, apply_gate(ctx->ggml_ctx, a_ff_out, a_ff_mods[2]));
+                ax             = gated_feed_forward(ctx, audio_ff.get(), ax, a_ff_mods[0], a_ff_mods[1], a_ff_mods[2], a_dim);
             }
 
             auto v_ff_mods = get_ada_values(ctx, v_table, v_timestep, v_dim, cross_attention_adaln ? 9 : 6, 3, 3);
-            auto vx_scaled = rms_norm(ctx->ggml_ctx, vx);
-            vx_scaled      = LTXV::modulate(ctx, vx_scaled, v_ff_mods[0], v_ff_mods[1]);
-            auto v_ff_out  = ff->forward(ctx, vx_scaled);
-            vx             = ggml_add(ctx->ggml_ctx, vx, apply_gate(ctx->ggml_ctx, v_ff_out, v_ff_mods[2]));
+            vx             = gated_feed_forward(ctx, ff.get(), vx, v_ff_mods[0], v_ff_mods[1], v_ff_mods[2], v_dim);
 
             return {vx, ax};
         }
@@ -788,19 +848,21 @@ namespace LTXV {
             blocks["av_ca_v2a_gate_adaln_single"]          = std::make_shared<AdaLayerNormSingle>(config.audio_hidden_size, 1);
 
             for (int i = 0; i < config.num_layers; i++) {
-                blocks["transformer_blocks." + std::to_string(i)] = std::make_shared<BasicAVTransformerBlock>(config.hidden_size,
-                                                                                                              config.audio_hidden_size,
-                                                                                                              config.num_attention_heads,
-                                                                                                              config.audio_num_attention_heads,
-                                                                                                              config.attention_head_dim,
-                                                                                                              config.audio_attention_head_dim,
-                                                                                                              config.cross_attention_dim,
-                                                                                                              config.audio_cross_attention_dim,
-                                                                                                              config.self_attention_gated || config.cross_attention_gated,
-                                                                                                              config.cross_attention_adaln,
-                                                                                                              config.video_rope_interleaved,
-                                                                                                              config.ff_bias,
-                                                                                                              config.audio_ff_bias);
+                auto transformer_block = std::make_shared<BasicAVTransformerBlock>(config.hidden_size,
+                                                                                   config.audio_hidden_size,
+                                                                                   config.num_attention_heads,
+                                                                                   config.audio_num_attention_heads,
+                                                                                   config.attention_head_dim,
+                                                                                   config.audio_attention_head_dim,
+                                                                                   config.cross_attention_dim,
+                                                                                   config.audio_cross_attention_dim,
+                                                                                   config.self_attention_gated || config.cross_attention_gated,
+                                                                                   config.cross_attention_adaln,
+                                                                                   config.video_rope_interleaved,
+                                                                                   config.ff_bias,
+                                                                                   config.audio_ff_bias);
+                transformer_block->set_token_chunk(config.token_chunk);
+                blocks["transformer_blocks." + std::to_string(i)] = transformer_block;
             }
 
             blocks["norm_out"]       = std::make_shared<LayerNorm>(config.hidden_size, 1e-6f, false);
@@ -1077,13 +1139,29 @@ namespace LTXV {
         sd::Tensor<float> vx_input_cache;
         sd::Tensor<float> ax_input_cache;
 
+        static LTXAVConfig configure(LTXAVConfig config, const char* model_args) {
+            for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
+                if (key != "token_chunk") {
+                    continue;
+                }
+                config.token_chunk = DiT::parse_token_chunk_arg(value, "LTX", config.token_chunk);
+            }
+            return config;
+        }
+
         LTXAVRunner(ggml_backend_t backend,
                     const String2TensorStorage& tensor_storage_map      = {},
                     const std::string& prefix                           = "model.diffusion_model",
-                    std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+                    std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+                    const char* model_args                              = nullptr)
             : DiffusionModelRunner(backend, prefix, weight_manager),
-              config(LTXAVConfig::detect_from_weights(tensor_storage_map, prefix)),
+              config(configure(LTXAVConfig::detect_from_weights(tensor_storage_map, prefix), model_args)),
               model(config) {
+            if (config.token_chunk == 0) {
+                LOG_INFO("LTX feed-forward token chunking disabled");
+            } else if (config.token_chunk > 0) {
+                LOG_INFO("LTX feed-forward token chunking: %lld tokens per range", static_cast<long long>(config.token_chunk));
+            }
             model.init(params_ctx, tensor_storage_map, prefix);
         }
 

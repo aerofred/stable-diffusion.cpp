@@ -13,17 +13,35 @@
 #include "core/ggml_tensor_utils.h"
 #include "model/common/block.hpp"
 #include "model/common/rope.hpp"
+#include "model/diffusion/dit.hpp"
 #include "model_loader.h"
 
 namespace LTXV {
 
-    constexpr int LTXAV_GRAPH_SIZE = 102400;
+    constexpr int LTXAV_GRAPH_SIZE = 262144;
 
     __STATIC_INLINE__ ggml_tensor* rms_norm(ggml_context* ctx,
                                             ggml_tensor* x,
                                             float eps = 1e-6f) {
         return ggml_rms_norm(ctx, x, eps);
     }
+
+    // Token range of an activation [dim, tokens, 1] or of a per-token
+    // modulation [dim, 1, tokens]; broadcast modulations pass through.
+    __STATIC_INLINE__ ggml_tensor* token_range(ggml_context* ctx, ggml_tensor* t, int64_t n_tokens, int64_t start, int64_t count) {
+        if (t == nullptr || count >= n_tokens) {
+            return t;
+        }
+        if (t->ne[1] == n_tokens && t->ne[2] == 1) {
+            return ggml_view_3d(ctx, t, t->ne[0], count, 1, t->nb[1], t->nb[2], start * t->nb[1]);
+        }
+        if (t->ne[1] == 1 && t->ne[2] == n_tokens) {
+            return ggml_view_3d(ctx, t, t->ne[0], 1, count, t->nb[1], t->nb[2], start * t->nb[2]);
+        }
+        return t;
+    }
+
+    using DiT::token_chunk_size;
 
     __STATIC_INLINE__ int count_prefix_blocks(const String2TensorStorage& tensor_storage_map,
                                               const std::string& prefix,
@@ -211,9 +229,16 @@ namespace LTXV {
     };
 
     struct CrossAttention : public GGMLBlock {
+        static constexpr int64_t FLASH_ATTN_KV_SCALE_MIN_KEYS = 2048;
+        static constexpr float FLASH_ATTN_KV_SCALE            = 1.f / 128.f;
+
         int64_t heads;
         int64_t dim_head;
         bool rope_interleaved;
+        int64_t query_dim;
+        // Query token chunking: <0 automatic, 0 off, >0 tokens per range.
+        int64_t q_chunk        = -1;
+        bool q_chunk_disabled_ = false;
 
         CrossAttention(int64_t query_dim,
                        int64_t context_dim,
@@ -221,7 +246,7 @@ namespace LTXV {
                        int64_t dim_head,
                        bool apply_gated_attention = false,
                        bool rope_interleaved      = true)
-            : heads(heads), dim_head(dim_head), rope_interleaved(rope_interleaved) {
+            : heads(heads), dim_head(dim_head), rope_interleaved(rope_interleaved), query_dim(query_dim) {
             int64_t inner_dim = heads * dim_head;
             blocks["q_norm"]  = std::make_shared<RMSNorm>(inner_dim, 1e-5f);
             blocks["k_norm"]  = std::make_shared<RMSNorm>(inner_dim, 1e-5f);
@@ -251,19 +276,148 @@ namespace LTXV {
             auto k_norm   = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
             auto to_out_0 = std::dynamic_pointer_cast<Linear>(blocks["to_out.0"]);
 
-            auto q = to_q->forward(ctx, x);
             auto k = to_k->forward(ctx, context);
             auto v = to_v->forward(ctx, context);
+            k      = k_norm->forward(ctx, k);
+            if (pe != nullptr && k_pe == nullptr) {
+                k_pe = pe;
+            }
 
-            q = q_norm->forward(ctx, q);
-            k = k_norm->forward(ctx, k);
+            // The CUDA flash-attention MMA kernel accumulates the unnormalized
+            // P*V sum in F16. With thousands of keys and flat attention (audio
+            // tokens attending every video token) it overflows to inf and the
+            // whole latent becomes NaN; observed above ~10k video tokens
+            // (640x480 with 38+ latent frames). Shrinking K/V keeps the
+            // accumulator in range; ggml_ext_attention_ext compensates.
+            float kv_scale = 1.f;
+            if (ctx->flash_attn_enabled && k->ne[1] > FLASH_ATTN_KV_SCALE_MIN_KEYS) {
+                kv_scale = FLASH_ATTN_KV_SCALE;
+            }
 
-            if (pe != nullptr) {
-                if (k_pe == nullptr) {
-                    k_pe = pe;
+            // Long query sequences: K and V are prepared once in the flash
+            // attention layout and the queries run by token ranges, so the
+            // projection, rope and attention temporaries of one range are
+            // released before the next.
+            const int64_t n_q       = x->ne[1];
+            const int64_t inner_dim = heads * dim_head;
+            const int64_t chunk     = token_chunk_size(q_chunk, inner_dim * static_cast<int64_t>(sizeof(float)) * 10, n_q);
+            int64_t pe_per_token    = 0;
+            if (pe == nullptr) {
+                pe_per_token = 1;
+            } else if (pe->ne[3] == n_q * heads) {
+                pe_per_token = heads;
+            } else if (pe->ne[3] == n_q) {
+                pe_per_token = 1;
+            }
+            const int64_t lk       = k->ne[1];
+            int64_t k_pe_per_token = 0;
+            if (k_pe == nullptr) {
+                k_pe_per_token = 1;
+            } else if (k_pe->ne[3] == lk * heads) {
+                k_pe_per_token = heads;
+            } else if (k_pe->ne[3] == lk) {
+                k_pe_per_token = 1;
+            }
+            const bool chunked = !q_chunk_disabled_ && chunk < n_q && mask == nullptr &&
+                                 ctx->flash_attn_enabled && !ctx->sage_attn_enabled &&
+                                 x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                                 x->ne[0] == query_dim && pe_per_token > 0 && k_pe_per_token > 0 &&
+                                 k->ne[2] == 1 && k->ne[3] == 1;
+            bool k_roped = false;
+            if (chunked) {
+                ggml_context* g = ctx->ggml_ctx;
+                if (ctx->attn_scale > 0.f) {
+                    kv_scale = ctx->attn_scale;
                 }
+                // Rope on K by token ranges too: its temporaries are several
+                // times the size of K and would otherwise set the block's peak.
+                if (k_pe != nullptr) {
+                    const int64_t k_chunk = token_chunk_size(q_chunk, inner_dim * static_cast<int64_t>(sizeof(float)) * 10, lk);
+                    if (k_chunk < lk) {
+                        DiT::TokenRangeWriter k_rope(g, ggml_cont(g, k));
+                        for (int64_t start = 0; start < lk; start += k_chunk) {
+                            const int64_t count = std::min(k_chunk, lk - start);
+                            auto k_c            = token_range(g, k, lk, start, count);
+                            auto kpe_c          = ggml_view_4d(g, k_pe, k_pe->ne[0], k_pe->ne[1], k_pe->ne[2], count * k_pe_per_token,
+                                                               k_pe->nb[1], k_pe->nb[2], k_pe->nb[3], start * k_pe_per_token * k_pe->nb[3]);
+                            auto r              = apply_hidden_rope(ctx, k_c, kpe_c, heads, dim_head, rope_interleaved);
+                            k_rope.write(r, start, count);
+                        }
+                        k = k_rope.finish();
+                    } else {
+                        k = apply_hidden_rope(ctx, k, k_pe, heads, dim_head, rope_interleaved);
+                    }
+                    k_roped = true;
+                }
+                // Scale and cast before the layout copy so the transposed copy is half size.
+                auto prepare_kv = [&](ggml_tensor* t) {
+                    if (kv_scale != 1.f) {
+                        t = ggml_ext_scale(ctx, t, kv_scale);
+                    }
+                    t       = ggml_cast(g, t, GGML_TYPE_F16);
+                    auto t4 = ggml_reshape_4d(g, t, dim_head, heads, lk, 1);
+                    t4      = ggml_cont(g, ggml_permute(g, t4, 0, 2, 1, 3));
+                    return ggml_reshape_3d(g, t4, dim_head, lk, heads);
+                };
+                auto k16          = prepare_kv(k);
+                auto v16          = prepare_kv(v);
+                const float scale = 1.f / std::sqrt(static_cast<float>(dim_head));
+                DiT::TokenRangeWriter result(g, ggml_cont(g, x));
+                bool supported = true;
+                for (int64_t start = 0; start < n_q && supported; start += chunk) {
+                    const int64_t count = std::min(chunk, n_q - start);
+                    auto x_c            = token_range(g, x, n_q, start, count);
+                    auto q_c            = q_norm->forward(ctx, to_q->forward(ctx, x_c));
+                    if (pe != nullptr) {
+                        auto pe_c = ggml_view_4d(g, pe, pe->ne[0], pe->ne[1], pe->ne[2], count * pe_per_token,
+                                                 pe->nb[1], pe->nb[2], pe->nb[3], start * pe_per_token * pe->nb[3]);
+                        q_c       = apply_hidden_rope(ctx, q_c, pe_c, heads, dim_head, rope_interleaved);
+                    }
+                    auto q4  = ggml_reshape_4d(g, q_c, dim_head, heads, count, 1);
+                    q4       = ggml_cont(g, ggml_permute(g, q4, 0, 2, 1, 3));
+                    auto q3  = ggml_reshape_3d(g, q4, dim_head, count, heads);
+                    auto att = ggml_flash_attn_ext(g, q3, k16, v16, nullptr, scale / kv_scale, 0.f, 0.f);
+                    if (start == 0 && !ggml_backend_supports_op(ctx->backend, att)) {
+                        supported = false;
+                        break;
+                    }
+                    ggml_prec_set_acc(att, GGML_PREC_F32);
+                    if (kv_scale != 1.f) {
+                        att = ggml_ext_scale(ctx, att, 1.f / kv_scale);
+                    }
+                    auto out_c = ggml_reshape_3d(g, att, inner_dim, count, 1);
+                    if (blocks.count("to_gate_logits") > 0) {
+                        auto to_gate_logits = std::dynamic_pointer_cast<Linear>(blocks["to_gate_logits"]);
+                        auto gate_logits    = to_gate_logits->forward(ctx, x_c);
+                        auto gates          = ggml_sigmoid(g, gate_logits);
+                        gates               = ggml_ext_scale(ctx, gates, 2.0f, true);
+                        gates               = ggml_reshape_4d(g, gates, 1, heads, count, 1);
+                        auto out4           = ggml_reshape_4d(g, out_c, dim_head, heads, count, 1);
+                        out4                = ggml_mul(g, out4, gates);
+                        out_c               = ggml_reshape_3d(g, out4, inner_dim, count, 1);
+                    }
+                    auto o_c = to_out_0->forward(ctx, out_c);
+                    auto set = result.write(o_c, start, count);
+                    if (start == 0 && !ggml_backend_supports_op(ctx->backend, set)) {
+                        supported = false;
+                        break;
+                    }
+                }
+                if (supported) {
+                    return result.finish();
+                }
+                LOG_WARN("%s lacks flash attention or GGML_OP_SET support; LTX query chunking disabled",
+                         ggml_backend_name(ctx->backend));
+                q_chunk_disabled_ = true;
+            }
+
+            auto q = to_q->forward(ctx, x);
+            q      = q_norm->forward(ctx, q);
+            if (pe != nullptr) {
                 q = apply_hidden_rope(ctx, q, pe, heads, dim_head, rope_interleaved);
-                k = apply_hidden_rope(ctx, k, k_pe, heads, dim_head, rope_interleaved);
+                if (!k_roped) {
+                    k = apply_hidden_rope(ctx, k, k_pe, heads, dim_head, rope_interleaved);
+                }
             }
 
             const bool strided_qk = ctx->flash_attn_enabled && !ctx->sage_attn_enabled &&
@@ -277,7 +431,7 @@ namespace LTXV {
                 k = ggml_permute(ctx->ggml_ctx, split_heads(k), 0, 2, 1, 3);
                 v = split_heads(v);
             }
-            auto out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->flash_attn_enabled);
+            auto out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->flash_attn_enabled, kv_scale);
 
             if (blocks.count("to_gate_logits") > 0) {
                 auto to_gate_logits = std::dynamic_pointer_cast<Linear>(blocks["to_gate_logits"]);

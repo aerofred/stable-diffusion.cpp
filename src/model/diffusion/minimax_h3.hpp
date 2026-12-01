@@ -62,6 +62,8 @@ namespace MiniMaxH3 {
         int patch_t                      = 1;
         int patch_h                      = 2;
         int patch_w                      = 2;
+        // Tokens per feed-forward range: <0 automatic, 0 disabled, >0 explicit.
+        int64_t token_chunk              = -1;
         float norm_eps                   = 1e-5f;
         float qk_norm_eps                = 1e-5f;
         float final_norm_eps             = 1e-5f;
@@ -231,6 +233,8 @@ namespace MiniMaxH3 {
 
     struct MLP : public UnaryBlock {
         int64_t ffn_hidden_size;
+        int64_t token_chunk        = -1;
+        bool token_chunk_disabled_ = false;
 
         MLP(int64_t hidden_size,
             int64_t ffn_hidden_size,
@@ -261,16 +265,23 @@ namespace MiniMaxH3 {
             }
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
-            auto fc1           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc1"]);
-            auto fc2           = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc2"]);
-            auto forward_chunk = [&](ggml_tensor* input) {
-                auto projected = fc1->forward(ctx, input);
-                auto activated = ggml_swiglu(ctx->ggml_ctx, projected);
-                return fc2->forward(ctx, activated);
-            };
+        ggml_tensor* feed_forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            auto fc1       = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc1"]);
+            auto fc2       = std::dynamic_pointer_cast<UnaryBlock>(blocks["fc2"]);
+            auto projected = fc1->forward(ctx, x);
+            auto activated = ggml_swiglu(ctx->ggml_ctx, projected);
+            return fc2->forward(ctx, activated);
+        }
 
-            int64_t chunk_size = x->ne[1];
+        // Long sequences run the feed-forward by token ranges so the 3 x ffn
+        // f32 intermediates of one range are released before the next. `x`
+        // must be owned by the caller and dead afterwards: each range's result
+        // is written back over its own tokens with chained in-place sets, and
+        // the final set view is the output.
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            ggml_context* g        = ctx->ggml_ctx;
+            const int64_t n_tokens = x->ne[1];
+            int64_t backend_chunk  = n_tokens;
             if (ctx->backend != nullptr) {
                 auto buft           = ggml_backend_get_default_buffer_type(ctx->backend);
                 size_t alignment    = ggml_backend_buft_get_alignment(buft);
@@ -279,19 +290,44 @@ namespace MiniMaxH3 {
                 // Use the backend's preferred allocation size as a conservative chunk budget.
                 // Matmul outputs are F32 even for quantized weights.
                 size_t token_bytes = ggml_row_size(GGML_TYPE_F32, std::max(x->ne[0], 2 * ffn_hidden_size)) * x->ne[2] * x->ne[3];
-                chunk_size         = static_cast<int64_t>(std::min<size_t>(chunk_size, std::max<size_t>(1, chunk_budget / token_bytes)));
+                backend_chunk      = static_cast<int64_t>(std::min<size_t>(backend_chunk, std::max<size_t>(1, chunk_budget / token_bytes)));
             }
-            if (chunk_size == x->ne[1]) {
-                return forward_chunk(x);
+            const int64_t chunk = std::min(backend_chunk,
+                                           DiT::token_chunk_size(token_chunk,
+                                                                 ffn_hidden_size * 3 * static_cast<int64_t>(sizeof(float)),
+                                                                 n_tokens));
+            const bool in_place = !token_chunk_disabled_ && chunk < n_tokens &&
+                                  x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                                  ggml_is_contiguous(x);
+            if (in_place) {
+                DiT::TokenRangeWriter out(g, x);
+                for (int64_t start = 0; start < n_tokens; start += chunk) {
+                    const int64_t count = std::min(chunk, n_tokens - start);
+                    auto x_c            = ggml_view_2d(g, x, x->ne[0], count, x->nb[1], static_cast<size_t>(start) * x->nb[1]);
+                    auto y              = feed_forward(ctx, x_c);
+                    auto set            = out.write(y, start, count);
+                    if (start == 0 && !ggml_backend_supports_op(ctx->backend, set)) {
+                        LOG_WARN("%s does not support GGML_OP_SET; MiniMax-H3 feed-forward token chunking disabled",
+                                 ggml_backend_name(ctx->backend));
+                        token_chunk_disabled_ = true;
+                        break;
+                    }
+                }
+                if (!token_chunk_disabled_) {
+                    return out.finish();
+                }
+            }
+            if (backend_chunk == n_tokens) {
+                return feed_forward(ctx, x);
             }
 
             std::vector<ggml_tensor*> chunks;
-            for (int64_t start = 0; start < x->ne[1]; start += chunk_size) {
-                auto input = ggml_ext_slice(ctx, x, 1, start, std::min(start + chunk_size, x->ne[1]), false);
+            for (int64_t start = 0; start < n_tokens; start += backend_chunk) {
+                auto input = ggml_ext_slice(ctx, x, 1, start, std::min(start + backend_chunk, n_tokens), false);
                 if (!ggml_is_contiguous(input)) {
                     input = ggml_cont(ctx->ggml_ctx, input);
                 }
-                chunks.push_back(forward_chunk(input));
+                chunks.push_back(feed_forward(ctx, input));
             }
             return ggml_ext_vec_concat(ctx, chunks, 1);
         }
@@ -605,6 +641,10 @@ namespace MiniMaxH3 {
                                                                             config.uses_adaln_curves());
         }
 
+        void set_token_chunk(int64_t value) {
+            std::dynamic_pointer_cast<MLP>(blocks["mlp"])->token_chunk = value;
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* t_emb,
@@ -756,6 +796,16 @@ namespace MiniMaxH3 {
                     std::make_shared<TransformerBlock>(config, config.block_ranks.empty() ? LowRankShape{} : config.block_ranks[static_cast<size_t>(i)]);
             }
             blocks["final_layer"] = std::make_shared<FinalLayer>(config);
+            set_token_chunk(config.token_chunk);
+        }
+
+        void set_token_chunk(int64_t value) {
+            for (auto& [name, block] : blocks) {
+                auto transformer_block = std::dynamic_pointer_cast<TransformerBlock>(block);
+                if (transformer_block) {
+                    transformer_block->set_token_chunk(value);
+                }
+            }
         }
 
         void init_params(ggml_context* ctx,
@@ -1240,14 +1290,29 @@ namespace MiniMaxH3 {
         sd::Tensor<int32_t> curve_upper_index_input_cache;
         sd::Tensor<float> curve_fraction_input_cache;
 
+        static Config configure(Config config, const char* model_args) {
+            for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
+                if (key == "token_chunk") {
+                    config.token_chunk = DiT::parse_token_chunk_arg(value, "MiniMax-H3", config.token_chunk);
+                }
+            }
+            return config;
+        }
+
         MiniMaxH3Runner(ggml_backend_t backend,
                         const String2TensorStorage& tensors,
                         const std::string& prefix                           = "model.diffusion_model",
                         std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                         const char* model_args                              = nullptr)
             : DiffusionModelRunner(backend, prefix, weight_manager),
-              config(Config::detect_from_weights(tensors, prefix)),
+              config(configure(Config::detect_from_weights(tensors, prefix), model_args)),
               model(config) {
+            if (config.token_chunk == 0) {
+                LOG_INFO("MiniMax-H3 feed-forward token chunking disabled");
+            } else if (config.token_chunk > 0) {
+                LOG_INFO("MiniMax-H3 feed-forward token chunking: %lld tokens per range",
+                         static_cast<long long>(config.token_chunk));
+            }
             float head_chunk_budget_gib = DEFAULT_ATTN_CHUNK_BUDGET_GIB;
             for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
                 if (key == "minimax_h3_attn_chunk_budget") {
