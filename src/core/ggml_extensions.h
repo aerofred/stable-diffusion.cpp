@@ -19,6 +19,28 @@ ggml_ext_op_t sd_ggml_rope_op();
 
 bool sd_ggml_rope_describe(const ggml_tensor* node);
 
+struct SDVAEPad3DParams {
+    int32_t left;
+    int32_t right;
+    int32_t top;
+    int32_t bottom;
+    int32_t front;
+};
+
+ggml_ext_op_t sd_ggml_vae_pad_3d_op();
+bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* params);
+
+struct SDVAEFrameNormParams {
+    int32_t groups;
+    float eps;
+};
+
+ggml_ext_op_t sd_ggml_vae_frame_norm_op();
+bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params);
+
+ggml_ext_op_t sd_ggml_swiglu_bias_op();
+bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
+
 struct SDI8Attributes {
     int64_t shape[3];
     int32_t group_size;
@@ -40,9 +62,10 @@ struct SDI8Operation {
     bool packed;
     const ggml_tensor* codebook;
     const ggml_tensor* relative_scale;
+    bool w4a4;
 
     int64_t k() const { return input->ne[0]; }
-    size_t decoded_weight_bytes() const { return codebook ? size_t(k()) * weight->ne[1] : 0; }
+    size_t decoded_weight_bytes() const { return w4a4 || codebook ? size_t(k()) * weight->ne[1] : 0; }
 };
 
 bool sd_ggml_valid_convrot_group(int group);

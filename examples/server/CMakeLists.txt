@@ -64,9 +64,9 @@ endif()
 
 add_executable(${TARGET}
     ../common/common.cpp
+    ../common/dgl_model_sources.cpp
     ../common/log.cpp
     ../common/media_io.cpp
-    ../common/media_metadata.cpp
     main.cpp
     server_access.cpp
     runtime.cpp
@@ -107,14 +107,7 @@ target_include_directories(${TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE stable-diffusion ${CMAKE_THREAD_LIBS_INIT})
-if(SD_WEBP)
-    target_compile_definitions(${TARGET} PRIVATE SD_USE_WEBP)
-    target_link_libraries(${TARGET} PRIVATE webp libwebpmux)
-endif()
-if(SD_WEBM)
-    target_compile_definitions(${TARGET} PRIVATE SD_USE_WEBM)
-    target_link_libraries(${TARGET} PRIVATE webm)
-endif()
+sd_add_download(${TARGET})
 
 # due to httplib; it contains a pragma for MSVC, but other things need explicit flags
 if(WIN32 AND NOT MSVC)

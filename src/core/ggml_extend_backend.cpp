@@ -1,4 +1,6 @@
 #include "core/ggml_extend_backend.h"
+
+#include "core/alloc_status.h"
 #include "core/ggml_extensions.h"
 
 #include <algorithm>
@@ -358,6 +360,35 @@ bool sd_backend_is(ggml_backend_t backend, const std::string& name) {
     return lower_copy(dev_name).find(lower_copy(name)) != std::string::npos;
 }
 
+bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device) {
+    if (device == nullptr)
+        return false;
+    const auto reg = ggml_backend_dev_backend_reg(device);
+    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0)
+        return false;
+    const char* description = ggml_backend_dev_description(device);
+    if (description == nullptr)
+        return false;
+    const auto name = lower_copy(description);
+    return name.find("amd") != std::string::npos ||
+           name.find("radeon") != std::string::npos ||
+           name.find("radv") != std::string::npos;
+}
+
+ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t device) {
+    if (device == nullptr)
+        return nullptr;
+    auto type = ggml_backend_dev_host_buffer_type(device);
+    if (type != nullptr) {
+        const auto owner = ggml_backend_buft_get_device(type);
+        // ggml's Vulkan host buffers are owned by the first device. Its host import
+        // path is disabled when either the first device or the importing device is AMD.
+        if (owner != device && (sd_backend_is_amd_vulkan(owner) || sd_backend_is_amd_vulkan(device)))
+            return nullptr;
+    }
+    return type;
+}
+
 bool sd_backend_is_cuda_family(ggml_backend_t backend) {
     const auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
     const auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -454,6 +485,36 @@ static ggml_backend_t init_named_backend(const std::string& name) {
     return ggml_backend_init_by_name(resolved.c_str(), nullptr);
 }
 
+bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes) {
+    if (device == nullptr || free_bytes == nullptr || total_bytes == nullptr) {
+        return false;
+    }
+#ifdef SD_USE_CUDA
+    // ggml's device discovery and memory query can leave another GPU selected
+    // on the calling thread.
+    CUcontext previous = nullptr;
+    if (cuCtxGetCurrent(&previous) != CUDA_SUCCESS) {
+        previous = nullptr;
+    }
+#endif
+    if (ggml_backend_dev_count() == 0) {
+        ggml_backend_load_all();
+    }
+    ggml_backend_dev_t dev = resolve_device_by_name(device);
+    if (dev != nullptr) {
+        *free_bytes  = 0;
+        *total_bytes = 0;
+        ggml_backend_dev_memory(dev, free_bytes, total_bytes);
+    }
+#ifdef SD_USE_CUDA
+    CUcontext current = nullptr;
+    if (cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != previous) {
+        cuCtxSetCurrent(previous);
+    }
+#endif
+    return dev != nullptr;
+}
+
 bool sd_backend_is_cpu(ggml_backend_t backend) {
     if (backend == nullptr) {
         return false;
@@ -472,6 +533,13 @@ bool sd_backend_is_cpu(ggml_backend_t backend) {
         it = is_cpu_by_device.emplace(dev, ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU).first;
     }
     return it->second;
+}
+
+sd::AllocStatus sd::backend_alloc_failure(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return AllocStatus::Failed;
+    }
+    return sd_backend_is_cpu(backend) ? AllocStatus::AllocFailed : AllocStatus::DeviceAllocFailed;
 }
 
 static int cuda_compiled_arch(ggml_backend_t backend) {
