@@ -28,6 +28,7 @@ struct SDSvrParams {
     std::string serve_html_path;
     std::string dgl_dir = "dgl";
     bool media_view = true;
+    bool builtin_recipes = true;
     std::vector<std::string> model_dirs;
     std::string output_dir;
     std::vector<std::string> api_keys;

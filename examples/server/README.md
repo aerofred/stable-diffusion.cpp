@@ -270,7 +270,8 @@ editing a built-in requires rebuilding the server. User recipes are read from
 the entire built-in recipe. Across roots, the first valid user recipe wins;
 overrides are logged. Duplicate user IDs within one root are rejected; invalid
 recipes are reported without removing a valid recipe from another root or the
-built-in version. Slots need only `id` and
+built-in version. Start the server with `--no-builtin-recipes` to list only
+user recipes. Slots need only `id` and
 `required`; the server supplies labels and search directories. Use `label`
 only when a recipe needs a more specific display name.
 
@@ -469,6 +470,7 @@ configured defaults.
 | `--dgl-dir <path>` | `dgl` | Script directory for the DGL editor |
 | `--output-dir <path>` | `output` | Directory for DGL writes and output previews |
 | `--no-media-view` | Off | Disable the media view endpoint |
+| `--no-builtin-recipes` | Off | List only the user recipes of the model directories |
 | `--max-pending-jobs <count>` | `64` | Maximum async jobs queued or generating |
 | `--completed-ttl-seconds <seconds>` | `600` | Retention time for completed async jobs |
 

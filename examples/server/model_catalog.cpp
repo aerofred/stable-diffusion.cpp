@@ -573,6 +573,8 @@ void refresh_model_catalog(ServerRuntime& runtime) {
         errors.push_back({{"file", file}, {"message", message}});
     };
     for (const char* builtin : k_builtin_recipes) {
+        if (!runtime.svr_params->builtin_recipes)
+            break;
         auto recipe      = normalize_recipe(json::parse(builtin));
         const auto id    = recipe.at("id").get<std::string>();
         recipe["source"] = "builtin";
